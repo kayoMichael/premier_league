@@ -55,16 +55,13 @@ class MatchPipeline(BaseDataSetScrapper):
         for league in MATCH_STATISTICS_LEAGUE:
             for year in range(2016, curr_season + 1):
                 season = str(year) if league == "mls" else f"{year}-{year + 1}"
-                urls.extend([f"{MatchUrl.get(
-                    league=league,
-                    page_type="overview"
-                )}?season={season}", f"{MatchUrl.get(
-                    league=league,
-                    page_type="stats"
-                )}/players?season={season}", f"{MatchUrl.get(
-                    league=league,
-                    page_type="overview"
-                )}/teams?season={season}"])
+                overview = MatchUrl.get(league=league, page_type="overview")
+                stats = MatchUrl.get(league=league, page_type="stats")
+                urls.extend([
+                    f"{overview}?season={season}",
+                    f"{stats}/players?season={season}",
+                    f"{overview}/teams?season={season}",
+                ])
 
         self.scrape_and_process_all(urls, rate_limit=4, return_html=False)
 

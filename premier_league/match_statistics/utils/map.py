@@ -1,3 +1,5 @@
+from typing import Optional
+
 TEAM_STAT_MAP = {
     "BallPossesion": "possession_pct",  # sic — FotMob's typo
     "expected_goals": "xg",
@@ -142,7 +144,7 @@ _POSITION_LINES = (   # (y below this) -> (right, centre, left)
 )
 
 
-def fine_position(vertical_layout: dict) -> str | None:
+def fine_position(vertical_layout: dict) -> Optional[str]:
     """'LB' / 'CDM' / 'RW' ... from a starter's verticalLayout. None for subs,
     who have no slot on the pitch."""
     if not isinstance(vertical_layout, dict):
