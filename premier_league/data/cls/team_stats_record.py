@@ -10,9 +10,12 @@ class TeamStatsRecord:
     formation: Optional[str] = None
     xg: Optional[float] = None
     xgot: Optional[float] = None
+    xgsp: Optional[float] = None         # set-play xG; not derivable elsewhere
     shots: Optional[int] = None
     shots_on_target: Optional[int] = None
     blocked_shots: Optional[int] = None
+    shots_woodwork: Optional[int] = None
+    touches_opp_box: Optional[int] = None
     big_chances: Optional[int] = None
     big_chances_missed: Optional[int] = None
     possession_pct: Optional[float] = None

@@ -14,6 +14,7 @@ class MatchRecord:
     match_name: Optional[str] = None
     round: Optional[str] = None
     round_name: Optional[str] = None
+    stage: Optional[str] = None              # 'regular_season' | 'playoff'
     kickoff_time_utc: Optional[str] = None
     status: Optional[str] = None
     home_score: Optional[int] = None

@@ -1,5 +1,6 @@
 from datetime import datetime
 from typing import Optional
+from urllib.parse import urlencode
 
 MATCH_STATISTICS_LEAGUE = ["la liga", "premier league", "serie a", "bundesliga", "ligue 1", "mls"]
 
@@ -134,3 +135,72 @@ class TRANSFERS_URL:
                 f"League {league} not found. The Available Leagues are: {', '.join(cls.BASE_URLS.keys()).title()}"
             )
         return cls.BASE_URLS[league]
+
+
+class SEASON_AWARDS_URL:
+    """FotMob's team-of-the-week API, which also serves Team of the Season
+    under roundId='TOTS'.
+
+    These are undocumented endpoints the web app calls client-side: the page
+    HTML carries only a `hasTotw` boolean, so the squads cannot be scraped
+    from the rendered page. Plain HTTP works — no browser, no auth header.
+
+    Two quirks worth knowing:
+      * The season parameter is slash-separated ('2025/2026'), unlike the
+        dashes used elsewhere in this module. Calendar-year leagues take a
+        bare year. urlencode() handles the %2F.
+      * An empty `team` response is ambiguous — a completed season with no
+        data (MLS before 2025) and an in-progress season whose TOTS has not
+        been awarded both return []. Use `rounds` to tell them apart: a live
+        season lists rounds without a TOTS entry, a gap season returns null.
+    """
+
+    BASE_URL = "https://www.fotmob.com/api/data/team-of-the-week/{PAGE}"
+    LEAGUE_IDS = {
+        "premier league": 47,
+        "la liga": 87,
+        "serie a": 55,
+        "ligue 1": 53,
+        "bundesliga": 54,
+        "mls": 130,
+    }
+    # leagues whose season is a single calendar year, not a cross-year pair
+    CALENDAR_YEAR_LEAGUES = {"mls"}
+    PAGE_TYPES = ("team", "rounds")
+    TEAM_OF_THE_SEASON = "TOTS"
+
+    @classmethod
+    def _season_param(cls, league: str, season: str) -> str:
+        """'2025-2026' or '2025' -> '2025/2026', or '2025' for MLS."""
+        if not season[:4].isdigit():
+            raise ValueError("Season should be in the format 'YYYY-YYYY' or 'YYYY'")
+        start = int(season[:4])
+        if league in cls.CALENDAR_YEAR_LEAGUES:
+            return str(start)
+        return f"{start}/{start + 1}"
+
+    @classmethod
+    def get(cls, league: str, season: str, page_type: str = "team",
+            round_id: Optional[str] = None) -> str:
+        """Returns the formatted URL for the given league and season.
+
+        page_type 'team' returns the XI itself, 'rounds' the available rounds.
+        round_id defaults to Team of the Season; pass a gameweek number as a
+        string for a Team of the Week.
+        """
+        league = league.lower().strip()
+        if league not in cls.LEAGUE_IDS:
+            raise ValueError(
+                f"League {league} not found. The Available Leagues are: {', '.join(cls.LEAGUE_IDS.keys())}"
+            )
+        if page_type not in cls.PAGE_TYPES:
+            raise ValueError(
+                f"Type {page_type} not found. The Available Types are: {', '.join(cls.PAGE_TYPES)}"
+            )
+        params = {
+            "leagueId": cls.LEAGUE_IDS[league],
+            "season": cls._season_param(league, season),
+        }
+        if page_type == "team":
+            params["roundId"] = round_id or cls.TEAM_OF_THE_SEASON
+        return f"{cls.BASE_URL.format(PAGE=page_type)}?{urlencode(params)}"

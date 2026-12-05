@@ -19,3 +19,5 @@ test/
 manual_test/
 prem_cache.sqlite
 cache.sqlite
+.agents
+.claude
