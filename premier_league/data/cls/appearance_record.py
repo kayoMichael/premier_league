@@ -10,6 +10,9 @@ class AppearanceRecord:
     is_starter: Optional[bool] = None
     is_substitute: Optional[bool] = None
     shirt_number: Optional[int] = None
+    position: Optional[str] = None           # Goalkeeper/Defender/Midfielder/Attacker
+    lineup_position: Optional[str] = None    # LB/CB/CDM/RW/ST...; starters only
+    formation_slot: Optional[int] = None     # FotMob positionId, the raw slot code
     minute_entered: Optional[int] = None
     minute_left: Optional[int] = None
     minutes_played: Optional[int] = None
@@ -20,6 +23,7 @@ class AppearanceRecord:
     xg: Optional[float] = None
     xa: Optional[float] = None
     xg_plus_xa: Optional[float] = None
+    npxg: Optional[float] = None             # non-penalty xG; 21% of blocks
     xgot: Optional[float] = None
     shots: Optional[int] = None
     shots_on_target: Optional[int] = None
@@ -56,6 +60,17 @@ class AppearanceRecord:
     fouls_won: Optional[int] = None
     offsides: Optional[int] = None
     penalties_conceded: Optional[int] = None
+    penalties_won: Optional[int] = None      # fouled for a pen; no other source
+    penalties_missed: Optional[int] = None   # sole source pre-2020 (no shotmap)
+    own_goals: Optional[int] = None          # also in match_events.is_own_goal
+    errors_led_to_goal: Optional[int] = None
+    hit_woodwork: Optional[int] = None       # sole source pre-2020 (no shotmap)
+    last_man_tackle: Optional[int] = None
+    clearances_off_the_line: Optional[int] = None
+    # cards: FotMob omits these from playerStats — derived from match_events
+    yellow_cards: Optional[int] = None
+    red_cards: Optional[int] = None          # straight reds only
+    second_yellow_cards: Optional[int] = None
     # keeper
     saves: Optional[int] = None
     goals_conceded: Optional[int] = None
@@ -64,6 +79,7 @@ class AppearanceRecord:
     punches: Optional[int] = None
     high_claims: Optional[int] = None
     sweeper_actions: Optional[int] = None
+    saved_penalties: Optional[int] = None
     dispossessed: Optional[int] = None
     dribbled_past: Optional[int] = None
     market_value: Optional[int] = None       # valuation snapshot at match time

@@ -1,7 +1,6 @@
 from premier_league.base import BaseDataSetScrapper
-from premier_league.utils.url import MatchUrl, MATCH_STATISTICS_LEAGUE
+from premier_league.utils.url import MatchUrl, MATCH_STATISTICS_LEAGUE, SEASON_AWARDS_URL
 from premier_league.utils.methods import current_season
-from premier_league.utils.xpath import MATCHES, XPathElement
 from premier_league.data.cls.match_record import MatchRecord
 from premier_league.data.cls.shot_record import ShotRecord
 from premier_league.data.cls.player_record import PlayerRecord
@@ -11,24 +10,29 @@ from premier_league.data.cls.appearance_record import AppearanceRecord
 from premier_league.data.cls.event_record import EventRecord
 from premier_league.data.cls.momentum_record import MomentumRecord
 from premier_league.data.cls.weather_record import WeatherRecord
+from premier_league.data.cls.season_squad_record import SeasonSquadRecord, SeasonSquadPlayerRecord
 from premier_league.data.cls.match_bundle import MatchBundle, ParseContext
+from premier_league.match_statistics.aggregates import build_team_seasons, build_player_seasons
 from premier_league.match_statistics.utils.helper import _int, _get, stat_value, stat_total, split_pct, to_num, _pct_ratio, upsert, replace_rows, season_name_for, insert_rows
-from premier_league.match_statistics.utils.map import TEAM_STAT_MAP, TEAM_FRACTION_MAP, TEAM_IGNORED, SHOT_OUTCOME, BODY_PART, PLAYER_IGNORED, PLAYER_FRACTION_MAP, PLAYER_STAT_MAP
+from premier_league.match_statistics.utils.map import TEAM_STAT_MAP, TEAM_FRACTION_MAP, TEAM_IGNORED, SHOT_OUTCOME, BODY_PART, PLAYER_IGNORED, PLAYER_FRACTION_MAP, PLAYER_STAT_MAP, CARD_COLUMN, PLAYER_POSITION, fine_position, canonical_team_id
 from dataclasses import asdict
+from collections import Counter, defaultdict
 import sqlite3
 from typing import Optional
 from pathlib import Path
 from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
 import json, time
+from urllib.parse import urlencode, urlparse, parse_qs
 
 OUT = Path("matches")
 OUT.mkdir(exist_ok=True)
+TOTW_OUT = Path("totw")
+TOTW_OUT.mkdir(exist_ok=True)
 SCHEMA_PATH = Path(__file__).parent / "schema.sql"
 
 class MatchPipeline(BaseDataSetScrapper):
     def __init__(self, db_name="matches.db"):
         super().__init__()
-        self.matches = None
         self.conn = sqlite3.connect(db_name)
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.initialize()
@@ -41,20 +45,11 @@ class MatchPipeline(BaseDataSetScrapper):
         self.conn.commit()
 
     def process_data(self):
-        urls = []
         curr_season = current_season()
-        for league in MATCH_STATISTICS_LEAGUE:
-            for year in range(2016, curr_season + 1):
-                season = str(year) if league == "mls" else f"{year}-{year + 1}"
-
-                url = MatchUrl.get(
-                    league=league,
-                    page_type="fixtures",
-                )
-
-                urls.append(f"{url}?season={season}&page=9999&group=by-date")
-
-        self.scrape_and_process_all(urls, rate_limit=4, return_html=False, process_func=self.extract_all_url)
+        seasons = [(league, str(year) if league == "mls" else f"{year}-{year + 1}")
+                   for league in MATCH_STATISTICS_LEAGUE
+                   for year in range(2016, curr_season + 1)]
+        self.scrape_matches(seasons)
 
         urls = []
         for league in MATCH_STATISTICS_LEAGUE:
@@ -73,41 +68,165 @@ class MatchPipeline(BaseDataSetScrapper):
 
         self.scrape_and_process_all(urls, rate_limit=4, return_html=False)
 
-    def extract_all_url(self, root: XPathElement, url: str):
-        script = root.xpath(MATCHES.MATCH_URLS)[0]
+        rounds_urls = []
+        for league in MATCH_STATISTICS_LEAGUE:
+            for year in range(2016, curr_season + 1):
+                if league == "mls" and year < 2025:
+                    continue  # FotMob published no MLS team-of-the-week before 2025
+                season = str(year) if league == "mls" else f"{year}-{year + 1}"
+                rounds_urls.append(
+                    SEASON_AWARDS_URL.get(league, season, page_type="rounds")
+                )
 
-        data = json.loads(script)
+        self.totw_urls = []
+        self.scrape_and_process_all(rounds_urls, rate_limit=4, return_html=True,
+                                    desc="TOTW rounds",
+                                    process_func=self.extract_totw_rounds)
+        self.scrape_and_process_all(self.totw_urls, rate_limit=4, return_html=True,
+                                    desc="TOTW squads",
+                                    process_func=self.save_totw)
 
-        fixtures = data["props"]["pageProps"]["fixtures"]["allMatches"]
-        self.matches = [(int(m["id"]), m["pageUrl"]) for m in fixtures]
+    @staticmethod
+    def _totw_path(league_id: str, season: str, round_id: str) -> Path:
+        """totw/47_2025-2026_TOTS.json — '/' is legal in a roundId ('1/2')
+        but not in a filename, so it becomes '-'."""
+        return TOTW_OUT / f"{league_id}_{season.replace('/', '-')}_{round_id.replace('/', '-')}.json"
+
+    def extract_totw_rounds(self, body: str, url: str) -> None:
+        """rounds payload -> concrete team URLs, collected on self.totw_urls.
+
+        A null body means a league-season FotMob never covered (MLS before
+        2025); a round list with no TOTS entry means the season is still
+        running. Neither is an error — both just yield fewer URLs.
+        """
+        try:
+            data = json.loads(body) if body else None
+        except (TypeError, json.JSONDecodeError):
+            print(f"TOTW rounds: non-JSON response for {url}")
+            return
+        if not data:
+            return
+
+        q = parse_qs(urlparse(url).query)
+        league_id, season = q["leagueId"][0], q["season"][0]
+        for r in data.get("rounds") or []:
+            round_id = r.get("roundId")
+            if round_id is None:
+                continue
+            round_id = str(round_id)
+            if self._totw_path(league_id, season, round_id).exists():
+                continue  # already downloaded; resumable like the match scrape
+            self.totw_urls.append(
+                SEASON_AWARDS_URL.BASE_URL.format(PAGE="team") + "?" + urlencode(
+                    {"leagueId": league_id, "season": season, "roundId": round_id})
+            )
+
+    def save_totw(self, body: str, url: str) -> None:
+        """Persist one XI to totw/. Parsed later, mirroring inject_data()."""
+        try:
+            squad = json.loads(body) if body else None
+        except (TypeError, json.JSONDecodeError):
+            print(f"TOTW squad: non-JSON response for {url}")
+            return
+        if not squad:
+            return  # [] — round exists but has no published XI
+
+        q = parse_qs(urlparse(url).query)
+        path = self._totw_path(q["leagueId"][0], q["season"][0], q["roundId"][0])
+        path.write_text(json.dumps(squad, indent=2))
+
+    def scrape_matches(self, seasons, site="https://www.fotmob.com", pause=4,
+                       timeout_ms=20000) -> dict:
+        """Download, through a real browser, every match of the given
+        (league, season) pairs that is not on disk yet.
+
+        FotMob only answers a real browser: its own JavaScript signs each API
+        call (the x-mas header) and a plain HTTP client gets 401. So the
+        fixture list is read from the rendered league page, and each match's
+        data is intercepted from the request its match page makes.
+
+        Returns the gaps: {(league, season): [match ids not downloaded]}, with
+        None in place of the list when the fixture list itself could not be
+        read. An empty dict means every listed match is on disk.
+
+        `site`, `pause` (seconds between match pages) and `timeout_ms` are
+        parameters so the tests can point this at a local server.
+        """
+        gaps = {}
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True)
             page = browser.new_page()
 
-            for mid, pageUrl in self.matches:
-                out_file = OUT / f"{mid}.json"
-                if out_file.exists():
-                    continue
-
+            def fetch_match(match_id, page_url):
                 try:
-                    with page.expect_response(lambda r, mid=mid: "matchDetails" in r.url and f"matchId={mid}" in r.url
-                                                                 and r.status == 200,
-                                              timeout=20000) as resp_info:
-                        page.goto(f"https://www.fotmob.com{pageUrl}",
-                                  wait_until="domcontentloaded")
-
-                    data = resp_info.value.json()
-                    got_id = str(data.get("general", {}).get("matchId"))
-                    if data.get("error") or got_id != str(mid):
-                        print(f"bad payload for {mid}: {data.get('message')}")
-                        continue
-
-                    out_file.write_text(json.dumps(data, indent=2))
-                    print(f"saved {mid}: {data['general']['matchName']}")
-                    time.sleep(4)
+                    with page.expect_response(
+                            lambda r: "matchDetails" in r.url
+                            and f"matchId={match_id}" in r.url and r.status == 200,
+                            timeout=timeout_ms) as response:
+                        page.goto(site + page_url, wait_until="domcontentloaded")
+                    payload = response.value.json()
                 except PWTimeout:
-                    print(f"timeout on {mid}, skipping")
+                    return None
+                time.sleep(pause)
+                return payload
+
+            for league, season in seasons:
+                fixtures_path = urlparse(MatchUrl.get(league=league, page_type="fixtures")).path
+                page.goto(f"{site}{fixtures_path}?season={season}&page=9999&group=by-date",
+                          wait_until="domcontentloaded")
+                page_data = page.evaluate(
+                    "() => document.getElementById('__NEXT_DATA__')?.textContent")
+                fixtures = _get(json.loads(page_data or "{}"),
+                                "props", "pageProps", "fixtures", "allMatches")
+                if not fixtures:
+                    print(f"{league} {season}: fixture list could not be read")
+                    gaps[(league, season)] = None
                     continue
+                still_missing = self.download_matches(fixtures, fetch_match)
+                print(f"{league} {season}: {len(fixtures)} listed, "
+                      f"{len(still_missing)} not downloaded {still_missing or ''}")
+                if still_missing:
+                    gaps[(league, season)] = still_missing
+            browser.close()
+        return gaps
+
+    def download_matches(self, fixtures, fetch_match, attempts=3) -> list[int]:
+        """Save every listed match that is not on disk yet.
+
+        `fixtures` is a FotMob fixture list. `fetch_match(match_id, page_url)`
+        returns that match's matchDetails payload, or None when it could not
+        be had. Each match gets `attempts` tries, because a single timeout
+        used to lose it for good, and a response is only saved if it is the
+        match that was asked for.
+
+        Returns the ids still not on disk, so a gap is reported to the
+        caller instead of scrolling past in the log.
+        """
+        still_missing = []
+        for fixture in fixtures:
+            match_id = int(fixture["id"])
+            out_file = OUT / f"{match_id}.json"
+            if out_file.exists():
+                continue
+            for _ in range(attempts):
+                payload = fetch_match(match_id, fixture["pageUrl"])
+                if str(_get(payload, "general", "matchId")) == str(match_id):
+                    out_file.write_text(json.dumps(payload, indent=2))
+                    break
+            else:
+                still_missing.append(match_id)
+        return still_missing
+
+    def build_database(self) -> None:
+        """Turn the scraped files on disk into a complete database.
+
+        Order matters: a squad attaches to a season row that only exists
+        once that season's matches are in, and the aggregates read both.
+        """
+        self.inject_data()
+        self.ingest_squads()
+        build_team_seasons(self.conn)
+        build_player_seasons(self.conn)
 
     def inject_data(self):
         for file in sorted(OUT.glob("*.json")):
@@ -136,14 +255,120 @@ class MatchPipeline(BaseDataSetScrapper):
                     import traceback
                     traceback.print_exc()
 
+    # ---------------------------------------------------------------- squads
+
+    @staticmethod
+    def _squad_formation(players: list) -> Optional[str]:
+        """'4-2-3-1' from the published pitch layout. Players sharing a y
+        value form a line; the deepest line is the keeper and is dropped."""
+        lines: dict[float, int] = defaultdict(int)
+        for p in players:
+            y = (p.get("verticalLayout") or {}).get("y")
+            if y is None:
+                return None
+            lines[round(float(y), 2)] += 1
+        if len(lines) < 2:
+            return None
+        ordered = [lines[y] for y in sorted(lines)]
+        return "-".join(str(n) for n in ordered[1:])
+
+    def parse_squad(self, path: Path) -> Optional[SeasonSquadRecord]:
+        """totw/{leagueId}_{season}_{roundId}.json -> SeasonSquadRecord.
+
+        The season segment is already in `seasons.name` form ('2025-2026',
+        or '2025' for calendar-year leagues), so it joins directly."""
+        try:
+            players = json.loads(path.read_text())
+        except json.JSONDecodeError as e:
+            print(f"CORRUPT {path.name}: {e}")
+            return None
+        if not players:
+            return None
+
+        league_id, season_name, round_id = path.stem.split("_", 2)
+        round_id = round_id.replace("-", "/") if round_id != season_name else round_id
+        row = self.conn.execute(
+            "SELECT id FROM seasons WHERE league_id=? AND name=?",
+            (int(league_id), season_name)).fetchone()
+        if row is None:
+            print(f"SKIP {path.name}: no season row for league {league_id} {season_name}")
+            return None
+
+        rec = SeasonSquadRecord(
+            season_id=row[0],
+            squad_type="team_of_the_season" if round_id == "TOTS" else "team_of_the_week",
+            squad_name=round_id,
+            formation=self._squad_formation(players),
+            source_url=SEASON_AWARDS_URL.BASE_URL.format(PAGE="team"),
+        )
+        for i, p in enumerate(players):
+            vl = p.get("verticalLayout") or {}
+            rec.players.append(SeasonSquadPlayerRecord(
+                player_id=_int(p.get("id")),
+                team_id=_int(p.get("teamId")),
+                position=fine_position(vl),
+                formation_slot=(f"{vl.get('x')},{vl.get('y')}"
+                                if vl.get("x") is not None else None),
+                selection_order=i,
+                rating=to_num((p.get("rating") or {}).get("num")),
+            ))
+        return rec
+
+    def insert_squad(self, rec: SeasonSquadRecord) -> None:
+        """Upsert the squad on its natural key, then replace its XI."""
+        for p in rec.players:
+            if p.player_id is not None:
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO players (id, name) VALUES (?, '<unknown>')",
+                    (p.player_id,))
+            if p.team_id is not None:
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO teams (id, name) VALUES (?, '<unknown>')",
+                    (p.team_id,))
+
+        upsert(self.conn, "season_squads", {
+            "season_id": rec.season_id, "squad_type": rec.squad_type,
+            "squad_name": rec.squad_name, "formation": rec.formation,
+            "source": rec.source, "source_url": rec.source_url,
+        }, pk=("season_id", "squad_type", "squad_name"))
+        squad_id = self.conn.execute(
+            "SELECT id FROM season_squads WHERE season_id=? AND squad_type=? AND squad_name=?",
+            (rec.season_id, rec.squad_type, rec.squad_name)).fetchone()[0]
+
+        self.conn.execute("DELETE FROM season_squad_players WHERE season_squad_id=?", (squad_id,))
+        rows = []
+        for p in rec.players:
+            if p.player_id is None:
+                continue
+            d = asdict(p)
+            d["season_squad_id"] = squad_id
+            rows.append(d)
+        insert_rows(self.conn, "season_squad_players", rows)
+
+    def ingest_squads(self) -> None:
+        """Parse everything in totw/ into season_squads + season_squad_players."""
+        ok = skipped = 0
+        for f in sorted(TOTW_OUT.glob("*.json")):
+            rec = self.parse_squad(f)
+            if rec is None:
+                skipped += 1
+                continue
+            with self.conn:
+                self.insert_squad(rec)
+            ok += 1
+        print(f"squads: {ok} ingested, {skipped} skipped")
+
     def parse_match(self, data: dict) -> MatchBundle:
         ctx = ParseContext()
         m = self._parse_match(data, ctx)
+        events = self._parse_events(data, m)
+        appearances = self._parse_appearances(data, m, ctx)
+        self._apply_cards(appearances, events)
         return MatchBundle(
             match=m,
             team_stats=self._parse_team_stats(data, m, ctx),
-            appearances=self._parse_appearances(data, m, ctx),
-            events=self._parse_events(data, m),
+            appearances=appearances,
+            events=events,
             shots=self._parse_shots(data, m, ctx),
             players=self._parse_players(data),
             coaches=self._parse_coaches(data, m),
@@ -155,7 +380,12 @@ class MatchPipeline(BaseDataSetScrapper):
 
 
     def _get_or_create_season(self, m: MatchRecord) -> int:
-        league_id = m.league_id or 0
+        # Key on the parent competition, not the stage the match was filed
+        # under. MLS files intra-conference games under one leagueId per
+        # conference and inter-conference games under 130, all with
+        # parentLeagueId 130; keying on leagueId split each MLS season in
+        # three. For leagues that are their own parent this changes nothing.
+        league_id = m.parent_league_id or m.league_id or 0
         name = season_name_for(m)
         key = (league_id, name)
         if key in self._season_cache:
@@ -223,6 +453,10 @@ class MatchPipeline(BaseDataSetScrapper):
                   "away_team_name", "finished", "cancelled"):
             row.pop(k, None)
         row["season_id"] = season_id
+        # A result that stands. "Abandoned" is finished AND cancelled (it is
+        # replayed as a separate fixture), so both flags are needed; the
+        # status text is a display label and varies ("Pen 4 - 1").
+        row["is_completed"] = int(bool(m.finished) and not m.cancelled)
         upsert(self.conn, "matches", row)
 
         # natural-PK children: OR REPLACE is idempotent
@@ -257,13 +491,15 @@ class MatchPipeline(BaseDataSetScrapper):
             league_id=_int(g.get("leagueId")),
             parent_league_id=_int(g.get("parentLeagueId")),
             league_name=g.get("leagueName"),
-            home_team_id=_int(_get(g, "homeTeam", "id")),
-            away_team_id=_int(_get(g, "awayTeam", "id")),
+            home_team_id=canonical_team_id(_int(_get(g, "homeTeam", "id"))),
+            away_team_id=canonical_team_id(_int(_get(g, "awayTeam", "id"))),
             home_team_name=_get(g, "homeTeam", "name"),
             away_team_name=_get(g, "awayTeam", "name"),
             match_name=g.get("matchName"),
             round=str(g.get("matchRound")) if g.get("matchRound") is not None else None,
             round_name=g.get("leagueRoundName"),
+            stage="playoff" if "playoff" in (g.get("leagueName") or "").lower()
+                  else "regular_season",
             kickoff_time_utc=g.get("matchTimeUTCDate"),
             status=_get(status, "reason", "long") or ("finished" if status.get("finished") else None),
             result_string=status.get("scoreStr"),
@@ -284,7 +520,7 @@ class MatchPipeline(BaseDataSetScrapper):
 
         # scores: match header.teams to home/away by id, don't trust ordering
         for t in _get(data, "header", "teams", default=[]) or []:
-            tid = _int(t.get("id"))
+            tid = canonical_team_id(_int(t.get("id")))
             if tid == m.home_team_id:
                 m.home_score = _int(t.get("score"))
             elif tid == m.away_team_id:
@@ -401,6 +637,9 @@ class MatchPipeline(BaseDataSetScrapper):
                         "country_code": p.get("countryCode"),
                         "market_value": _int(p.get("marketValue")),
                         "age": _int(p.get("age")),
+                        "position": PLAYER_POSITION.get(p.get("usualPlayingPositionId")),
+                        "lineup_position": fine_position(p.get("verticalLayout")),
+                        "formation_slot": _int(p.get("positionId")),
                     }
                     for se in perf.get("substitutionEvents") or []:
                         if se.get("type") == "subIn":
@@ -445,7 +684,7 @@ class MatchPipeline(BaseDataSetScrapper):
                 match_id=m.id,
                 player_id=pid,
                 player_name=p.get("name"),
-                team_id=_int(p.get("teamId")),
+                team_id=canonical_team_id(_int(p.get("teamId"))),
                 player_of_match=bool(p.get("isPotm")) or None,
             )
 
@@ -459,6 +698,9 @@ class MatchPipeline(BaseDataSetScrapper):
                 rec.minute_left = li["minute_left"]
                 rec.market_value = li["market_value"]
                 rec.age_at_match = li["age"]
+                rec.position = li["position"]
+                rec.lineup_position = li["lineup_position"]
+                rec.formation_slot = li["formation_slot"]
                 if li["potm"]:
                     rec.player_of_match = True
 
@@ -679,6 +921,27 @@ class MatchPipeline(BaseDataSetScrapper):
                                       value=to_num(pt.get("value"))))
         return out
 
+
+    @staticmethod
+    def _apply_cards(appearances: list[AppearanceRecord],
+                     events: list[EventRecord]) -> None:
+        """Fill per-player card counts from the match timeline, in place.
+
+        FotMob does not expose cards in content.playerStats at all, so the
+        timeline is the only source. A second-yellow dismissal arrives as a
+        'YellowRed' event alongside its own 'Yellow', so a sent-off player ends
+        up yellow_cards=1, second_yellow_cards=1, red_cards=0 — matching how
+        football records it. Left as NULL rather than 0 when a player has no
+        card, consistent with every other stat column here."""
+        tally: dict[int, Counter] = defaultdict(Counter)
+        for e in events:
+            col = CARD_COLUMN.get(e.card_type)
+            if col and e.player_id is not None:
+                tally[e.player_id][col] += 1
+        for a in appearances:
+            for col, n in tally.get(a.player_id, {}).items():
+                setattr(a, col, n)
+
     @staticmethod
     def _parse_weather(data: dict, m: MatchRecord) -> Optional[WeatherRecord]:
         """content.weather -> WeatherRecord, or None when absent.
@@ -709,5 +972,5 @@ class MatchPipeline(BaseDataSetScrapper):
 
 if __name__ == '__main__':
     scraper = MatchPipeline()
-    scraper.inject_data()
+    scraper.build_database()
     print(scraper.global_unmapped_keys)

@@ -152,6 +152,7 @@ CREATE TABLE IF NOT EXISTS player_seasons (
     xa                         REAL,
     xg_plus_xa                 REAL,
     xg_on_target               REAL,
+    npxg                       REAL,
     shots                      INTEGER,
     shots_on_target            INTEGER,
     blocked_shots              INTEGER,
@@ -198,6 +199,7 @@ CREATE TABLE IF NOT EXISTS player_seasons (
     saves                      INTEGER,
     goals_conceded             INTEGER,
     goals_prevented            REAL,
+    saved_penalties            INTEGER,
     clean_sheets               INTEGER,
     punches                    INTEGER,
     high_claims                INTEGER,
@@ -227,6 +229,7 @@ CREATE TABLE IF NOT EXISTS matches (
     page_url                 TEXT,
     kickoff_time_utc         DATETIME,
     status                   TEXT,
+    is_completed             INTEGER,              -- boolean 0/1: finished and not cancelled
     round                    TEXT,
     round_name               TEXT,
     stage                    TEXT,
@@ -408,9 +411,7 @@ CREATE TABLE IF NOT EXISTS appearances (
     goals_prevented            REAL,
     clean_sheet                INTEGER,            -- boolean 0/1
     punches                    INTEGER,
-    saved_penalties_in_shootout INTEGER,
     high_claims                INTEGER,
-    own_goal                   INTEGER,
     keeper_recoveries          INTEGER,
     sweeper_actions            INTEGER,
     accurate_keeper_passes     INTEGER,
@@ -422,9 +423,6 @@ CREATE TABLE IF NOT EXISTS appearances (
     age_at_match               INTEGER,
     hit_woodwork               INTEGER,
     last_man_tackle            INTEGER,
-    clearance_off_the_line     INTEGER,
-    crosses                    INTEGER,
-    missed_penalty             INTEGER,
     saved_penalties            INTEGER,
     created_at                 DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at                 DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -553,7 +551,9 @@ CREATE TABLE IF NOT EXISTS season_squads (
     source_url   TEXT,
     created_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (season_id) REFERENCES seasons(id)
+    FOREIGN KEY (season_id) REFERENCES seasons(id),
+    -- natural key: the surrogate id alone would duplicate on re-ingest
+    UNIQUE (season_id, squad_type, squad_name)
 );
 
 -- -----------------------------------------------------------------------------

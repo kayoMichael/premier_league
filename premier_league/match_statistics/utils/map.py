@@ -30,12 +30,12 @@ TEAM_FRACTION_MAP = {
 }
 # team keys we see but deliberately don't store (don't warn about these)
 TEAM_IGNORED = {
-    "shots", "expected_goals_open_play", "expected_goals_set_play",
+    "shots", "expected_goals_open_play",
     "expected_goals_non_penalty", "ShotsOffTarget",
     "shots_inside_box", "shots_outside_box", "own_half_passes",
     "opposition_half_passes", "long_balls_accurate", "accurate_crosses",
     "player_throws", "ground_duels_won",
-    "dribbles_succeeded", "discipline", "duels", "defense", "passes",
+    "dribbles_succeeded", "discipline", "duels", "defense",
     "physical_metrics_running", "physical_metrics_running", "physical_metrics_distance_covered",
     "physical_metrics_number_of_sprints", "physical_metrics_sprinting", "physical_metrics_walking"
 }
@@ -76,10 +76,9 @@ PLAYER_STAT_MAP = {
     "dribbled_past": ("dribbled_past", int),
     "shots_woodwork": ("hit_woodwork", int),
     "last_man_tackle": ("last_man_tackle", int),
-    "clearance_off_the_line": ("clearance_off_the_line", int),
-    "crosses": ("crosses", int),
-    "missed_penalty": ("missed_penalty", int),
-    "owngoal": ("own_goal", int),
+    "clearance_off_the_line": ("clearances_off_the_line", int),
+    "missed_penalty": ("penalties_missed", int),
+    "owngoal": ("own_goals", int),
     # keeper
     "saves": ("saves", int),
     "goals_conceded": ("goals_conceded", int),
@@ -87,7 +86,6 @@ PLAYER_STAT_MAP = {
     "punches": ("punches", int),
     "keeper_high_claim": ("high_claims", int),
     "keeper_sweeper": ("sweeper_actions", int),
-    "saved_penalties_in_shootout": ("saved_penalties_in_shootout", int),
     "saved_penalties": ("saved_penalties", int),
 }
 # fractionWithPercentage keys -> (value_col, total_col, pct_col_or_None)
@@ -102,6 +100,9 @@ PLAYER_FRACTION_MAP = {
 PLAYER_IGNORED = {
     "Shotmap", "defensive_actions", "shot_accuracy", "ShotsOffTarget",
     "duel_lost", "keeper_diving_save", "saves_inside_box", "player_throws",
+    # deliberately not stored: "crosses" is superseded by the accurate/attempted
+    # pair, and shootout saves occur 3x in 149k blocks (league play has no shootouts)
+    "crosses", "saved_penalties_in_shootout",
     "expected_goals_on_target_faced", "corners", "physical_metrics_distance_covered",
     "physical_metrics_walking",
     "physical_metrics_running",
@@ -115,3 +116,57 @@ SHOT_OUTCOME = {  # eventType (+isBlocked) -> outcome label
     "Goal": "Goal", "Miss": "Miss", "Post": "Post",
 }
 BODY_PART = {"Header": "Head", "LeftFoot": "Left foot", "RightFoot": "Right foot"}
+
+# match_events.card_type -> appearances column. "YellowRed" is a second-yellow
+# dismissal, kept distinct from a straight red.
+CARD_COLUMN = {"Yellow": "yellow_cards", "Red": "red_cards",
+               "YellowRed": "second_yellow_cards"}
+
+
+# usualPlayingPositionId -> coarse bucket. Verified empirically: bucket 0
+# makes saves in 92% of appearances, 3 scores in 24%, 1 in 4%.
+PLAYER_POSITION = {0: "Goalkeeper", 1: "Defender", 2: "Midfielder", 3: "Attacker"}
+
+# Fine position comes from the starter's verticalLayout, not from a string --
+# FotMob ships no position label in the match payload. y is depth (0 = own
+# goal), x is lateral. Orientation confirmed against known players: positionId
+# 32 (x=0.12) is Ben White / Frimpong / Timber, positionId 38 (x=0.88) is
+# Robertson / Kerkez / Calafiori, so LOW x is the RIGHT flank.
+_POSITION_LINES = (   # (y below this) -> (right, centre, left)
+    (0.20, ("GK",  "GK",  "GK")),
+    (0.42, ("RB",  "CB",  "LB")),
+    (0.55, ("RWB", "CDM", "LWB")),
+    (0.65, ("RM",  "CM",  "LM")),
+    (0.78, ("RW",  "CAM", "LW")),
+    (9.99, ("RF",  "ST",  "LF")),
+)
+
+
+def fine_position(vertical_layout: dict) -> str | None:
+    """'LB' / 'CDM' / 'RW' ... from a starter's verticalLayout. None for subs,
+    who have no slot on the pitch."""
+    if not isinstance(vertical_layout, dict):
+        return None
+    y, x = vertical_layout.get("y"), vertical_layout.get("x")
+    if y is None or x is None:
+        return None
+    side = 0 if x <= 0.25 else (2 if x >= 0.75 else 1)
+    for cutoff, labels in _POSITION_LINES:
+        if y < cutoff:
+            return labels[side]
+    return None
+
+
+# Retired FotMob team id -> the id the club has used ever since. Twelve MLS
+# 2016 matches carry the retired id in every part of the payload, so nothing
+# in the file points to the current one and it has to be listed here. A club
+# split across two ids shows up as two short rows in a season's standings.
+TEAM_ID_ALIASES = {
+    7949: 6399,        # FC Dallas
+    307692: 161195,    # CF Montreal ("Montreal Impact" at the time)
+}
+
+
+def canonical_team_id(team_id):
+    """The id a club is stored under. Unknown ids pass through unchanged."""
+    return TEAM_ID_ALIASES.get(team_id, team_id)
