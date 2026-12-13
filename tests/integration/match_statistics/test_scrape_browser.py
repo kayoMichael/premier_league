@@ -53,8 +53,10 @@ def fotmob():
     """Start a stand-in site; returns a function (listed, delivered) -> base url."""
     servers = []
 
-    def start(listed_ids, delivered_ids=()):
+    def start(listed_ids=None, delivered_ids=(), entries=None):
         delivered = [str(i) for i in delivered_ids]
+        if entries is None and listed_ids is not None:
+            entries = [listed(i) for i in listed_ids]
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):  # keep test output clean
@@ -72,9 +74,9 @@ def fotmob():
                 url = urlparse(self.path)
                 if url.path.startswith("/leagues/"):
                     block = ""
-                    if listed_ids is not None:
+                    if entries is not None:
                         page_data = {"props": {"pageProps": {"fixtures": {
-                            "allMatches": [listed(i) for i in listed_ids]}}}}
+                            "allMatches": entries}}}}
                         block = ('<script id="__NEXT_DATA__" type="application/json">'
                                  + json.dumps(page_data) + "</script>")
                     self._send(f"<html><body>{block}</body></html>", "text/html")
@@ -82,8 +84,13 @@ def fotmob():
                     self._send(
                         "<html><body><script>"
                         f"const delivered = {json.dumps(delivered)};"
-                        "const id = location.hash.slice(1);"
-                        "if (delivered.includes(id)) fetch('/api/data/matchDetails?matchId=' + id);"
+                        "const load = () => { const id = location.hash.slice(1);"
+                        "  if (delivered.includes(id)) fetch('/api/data/matchDetails?matchId=' + id); };"
+                        "load();"
+                        # Both legs of a pairing share one path and differ only by
+                        # #id, so going from one to the other does not reload the
+                        # page. The real site reacts to the hash change; so does this.
+                        "window.addEventListener('hashchange', load);"
                         "</script></body></html>", "text/html")
                 elif url.path == "/api/data/matchDetails":
                     match_id = int(parse_qs(url.query)["matchId"][0])
@@ -135,3 +142,29 @@ def test_season_whose_fixture_list_cannot_be_read_is_reported(
     gaps = pipeline.scrape_matches([SEASON], site=site, pause=0)
 
     assert gaps == {SEASON: None}   # None: the list itself, not a match in it
+
+
+def test_season_fixture_list_is_saved_for_the_offline_build(
+        pipeline, archive, fotmob, tmp_path):
+    site = fotmob(listed_ids=[1, 2], delivered_ids=[1, 2])
+
+    pipeline.scrape_matches([SEASON], site=site, pause=0)
+
+    saved = json.loads((tmp_path / "fixtures" / "47_2024-2025.json").read_text())
+    assert [entry["id"] for entry in saved] == ["1", "2"]
+
+
+def test_update_downloads_what_was_played_and_lists_what_was_not(
+        pipeline, archive, fotmob):
+    site = fotmob(delivered_ids=[1], entries=[
+        listed(1, kickoff="2024-11-02T15:00:00.000Z"),
+        listed(2, played=False, kickoff="2025-05-25T15:00:00.000Z"),
+    ])
+
+    gaps = pipeline.update_database([SEASON], site=site, pause=0)
+
+    matches = pipeline.conn.execute(
+        "SELECT id, is_completed FROM matches ORDER BY id").fetchall()
+    assert matches == [(1, 1), (2, 0)]
+    assert gaps == {}
+    assert sorted(f.name for f in archive.iterdir()) == ["1.json"]

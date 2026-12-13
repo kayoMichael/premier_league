@@ -156,7 +156,6 @@ CREATE TABLE IF NOT EXISTS player_seasons (
     shots                      INTEGER,
     shots_on_target            INTEGER,
     blocked_shots              INTEGER,
-    big_chances                INTEGER,
     big_chances_missed         INTEGER,
     touches                    INTEGER,
     touches_in_opposition_box  INTEGER,
@@ -173,8 +172,8 @@ CREATE TABLE IF NOT EXISTS player_seasons (
     accurate_long_balls        INTEGER,
     attempted_long_balls       INTEGER,
     passes_into_final_third    INTEGER,
+    line_breaking_passes       INTEGER,
     tackles_won                INTEGER,
-    tackles_attempted          INTEGER,
     interceptions              INTEGER,
     recoveries                 INTEGER,
     clearances                 INTEGER,
@@ -203,11 +202,7 @@ CREATE TABLE IF NOT EXISTS player_seasons (
     clean_sheets               INTEGER,
     punches                    INTEGER,
     high_claims                INTEGER,
-    recoveries_as_keeper       INTEGER,
     sweeper_actions            INTEGER,
-    accurate_keeper_passes     INTEGER,
-    attempted_keeper_passes    INTEGER,
-    keeper_pass_accuracy_pct   REAL,
     average_rating             REAL,
     player_of_match_awards     INTEGER,
     created_at                 DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -340,8 +335,6 @@ CREATE TABLE IF NOT EXISTS appearances (
     team_id                    INTEGER NOT NULL,
     is_starter                 INTEGER,            -- boolean 0/1
     is_substitute              INTEGER,
-    entered_match              INTEGER,
-    left_match                 INTEGER,
     position                   TEXT,
     lineup_position            TEXT,
     formation_slot             TEXT,
@@ -365,7 +358,6 @@ CREATE TABLE IF NOT EXISTS appearances (
     shots                      INTEGER,
     shots_on_target            INTEGER,
     blocked_shots              INTEGER,
-    big_chances                INTEGER,
     big_chances_missed         INTEGER,
     touches                    INTEGER,
     touches_in_opposition_box  INTEGER,
@@ -382,8 +374,8 @@ CREATE TABLE IF NOT EXISTS appearances (
     accurate_long_balls        INTEGER,
     attempted_long_balls       INTEGER,
     passes_into_final_third    INTEGER,
+    line_breaking_passes       INTEGER,            -- only in files downloaded since 2026
     tackles_won                INTEGER,
-    tackles_attempted          INTEGER,
     interceptions              INTEGER,
     recoveries                 INTEGER,
     clearances                 INTEGER,
@@ -412,11 +404,7 @@ CREATE TABLE IF NOT EXISTS appearances (
     clean_sheet                INTEGER,            -- boolean 0/1
     punches                    INTEGER,
     high_claims                INTEGER,
-    keeper_recoveries          INTEGER,
     sweeper_actions            INTEGER,
-    accurate_keeper_passes     INTEGER,
-    attempted_keeper_passes    INTEGER,
-    keeper_pass_accuracy_pct   REAL,
     dispossessed               INTEGER,
     dribbled_past              INTEGER,
     market_value               INTEGER,            -- valuation snapshot at match time
@@ -638,6 +626,10 @@ CREATE INDEX IF NOT EXISTS idx_events_team               ON match_events(team_id
 CREATE INDEX IF NOT EXISTS idx_shots_match               ON shots(match_id);
 CREATE INDEX IF NOT EXISTS idx_shots_player              ON shots(player_id);
 CREATE INDEX IF NOT EXISTS idx_shots_team                ON shots(team_id);
+-- Not for queries: replacing a match deletes its events, and for each deleted
+-- event SQLite must check that no shot still points at it. Without this index
+-- that check reads every shot in the table, once per event.
+CREATE INDEX IF NOT EXISTS idx_shots_match_event         ON shots(match_event_id);
 CREATE INDEX IF NOT EXISTS idx_awards_season             ON season_awards(season_id);
 CREATE INDEX IF NOT EXISTS idx_awards_player             ON season_awards(player_id);
 CREATE INDEX IF NOT EXISTS idx_squads_season             ON season_squads(season_id);

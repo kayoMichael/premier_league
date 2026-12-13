@@ -93,3 +93,13 @@ def test_response_that_is_not_the_requested_match_is_not_saved(
 
     assert not (archive / "1.json").exists()
     assert still_missing == [1]
+
+
+def test_fixture_not_played_yet_is_neither_fetched_nor_reported(pipeline, archive):
+    source = Source()
+
+    still_missing = pipeline.download_matches([listed(1, played=False)], source)
+
+    assert source.asked_for == []
+    assert not (archive / "1.json").exists()
+    assert still_missing == []
