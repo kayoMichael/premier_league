@@ -53,6 +53,10 @@ PLAYER_STAT_MAP = {
     "xg_and_xa": ("xg_plus_xa", float),
     "expected_goals_non_penalty": ("npxg", float),
     "errors_led_to_goal": ("errors_led_to_goal", int),
+    # FotMob added these to its payloads in 2026. Files downloaded before
+    # then lack them, even for matches where FotMob now has the numbers.
+    "errors_led_to_shot": ("errors_led_to_shot", int),
+    "line_breaking_passes": ("line_breaking_passes", int),
     "expected_goals_on_target_variant": ("xgot", float),
     "total_shots": ("shots", int),
     "ShotsOnTarget": ("shots_on_target", int),
@@ -111,7 +115,7 @@ PLAYER_IGNORED = {
     "physical_metrics_sprinting",
     "physical_metrics_topspeed",
     "physical_metrics_number_of_sprints",
-    "fantasy_points"
+    "fantasy_points", "fantasy_assists",
 }
 
 SHOT_OUTCOME = {  # eventType (+isBlocked) -> outcome label
@@ -134,13 +138,20 @@ PLAYER_POSITION = {0: "Goalkeeper", 1: "Defender", 2: "Midfielder", 3: "Attacker
 # goal), x is lateral. Orientation confirmed against known players: positionId
 # 32 (x=0.12) is Ben White / Frimpong / Timber, positionId 38 (x=0.88) is
 # Robertson / Kerkez / Calafiori, so LOW x is the RIGHT flank.
-_POSITION_LINES = (   # (y below this) -> (right, centre, left)
-    (0.20, ("GK",  "GK",  "GK")),
-    (0.42, ("RB",  "CB",  "LB")),
-    (0.55, ("RWB", "CDM", "LWB")),
-    (0.65, ("RM",  "CM",  "LM")),
-    (0.78, ("RW",  "CAM", "LW")),
-    (9.99, ("RF",  "ST",  "LF")),
+# One row per line of the team, from the goalkeeper forward:
+#   (line ends at this y, a flank is this wide, (right, centre, left))
+# A player is on a flank when his x is within the flank width of the
+# touchline. On the defensive line the flank is narrow on purpose: full-backs
+# stand at x = 0.11-0.12 and 0.88-0.89, while the outer centre-backs of a
+# back three stand at 0.21 and 0.79 and must not be taken for full-backs.
+# Further forward, x = 0.21 / 0.79 really is the wide player of a three.
+_POSITION_LINES = (
+    (0.20, 0.25, ("GK",  "GK",  "GK")),
+    (0.42, 0.16, ("RB",  "CB",  "LB")),
+    (0.55, 0.25, ("RWB", "CDM", "LWB")),
+    (0.65, 0.25, ("RM",  "CM",  "LM")),
+    (0.78, 0.25, ("RW",  "CAM", "LW")),
+    (9.99, 0.25, ("RF",  "ST",  "LF")),
 )
 
 
@@ -152,10 +163,13 @@ def fine_position(vertical_layout: dict) -> Optional[str]:
     y, x = vertical_layout.get("y"), vertical_layout.get("x")
     if y is None or x is None:
         return None
-    side = 0 if x <= 0.25 else (2 if x >= 0.75 else 1)
-    for cutoff, labels in _POSITION_LINES:
-        if y < cutoff:
-            return labels[side]
+    for line_end, flank, (right, centre, left) in _POSITION_LINES:
+        if y < line_end:
+            if x <= flank:
+                return right
+            if x >= 1 - flank:
+                return left
+            return centre
     return None
 
 

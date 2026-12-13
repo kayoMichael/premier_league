@@ -14,26 +14,61 @@ exists twice, and the status label of a finished match varies ("Full-Time",
 """
 
 # appearances columns that sum straight into the same-named player_seasons
-# column. Five more (big_chances, tackles_attempted, errors_led_to_shot,
-# accurate/attempted_keeper_passes) exist in both but FotMob never populates
-# them, and recoveries_as_keeper has no source at all.
+# column.
 SUM_COLUMNS = [
-    "minutes_played", "goals", "assists", "penalties_missed", "own_goals",
+    "minutes_played", "goals", "assists", "penalties_scored", "penalties_missed",
+    "own_goals",
     "xg", "xa", "xg_plus_xa", "npxg", "shots", "shots_on_target",
     "blocked_shots", "big_chances_missed", "touches",
     "touches_in_opposition_box", "successful_dribbles", "attempted_dribbles",
     "accurate_passes", "total_passes", "chances_created",
     "big_chances_created", "accurate_crosses", "attempted_crosses",
     "accurate_long_balls", "attempted_long_balls", "passes_into_final_third",
+    "line_breaking_passes",
     "tackles_won", "interceptions", "recoveries", "clearances",
     "headed_clearances", "clearances_off_the_line", "blocks", "duels_won",
     "duels_attempted", "ground_duels_won", "ground_duels_attempted",
     "aerial_duels_won", "aerial_duels_attempted", "fouls_committed",
     "fouls_won", "yellow_cards", "second_yellow_cards", "red_cards",
-    "errors_led_to_goal", "penalties_won", "penalties_conceded", "saves",
+    "errors_led_to_goal", "errors_led_to_shot", "penalties_won",
+    "penalties_conceded", "saves",
     "goals_conceded", "goals_prevented", "saved_penalties", "punches",
     "high_claims", "sweeper_actions",
 ]
+
+# What one player_seasons row is grouped by: column -> where it comes from.
+PLAYER_SEASON_KEY = {
+    "season_id": "m.season_id",
+    "player_id": "a.player_id",
+    "team_id": "a.team_id",
+}
+
+# Whether a player took part in a match, as opposed to being named in the
+# squad. appearances keeps a row for every substitute, including the ones who
+# never left the bench (about a quarter of all rows). He took part if he
+# started, has a minute he came on, or has minutes recorded; the last two
+# differ for a substitute sent on so late that no minutes were counted.
+_TOOK_PART = ("(COALESCE(a.is_starter, 0) = 1 OR a.minute_entered IS NOT NULL"
+              " OR COALESCE(a.minutes_played, 0) > 0)")
+
+# Columns that are worked out rather than summed: column -> SQL expression.
+# Percentages are recomputed from the season's totals, never averaged.
+PLAYER_SEASON_DERIVED = {
+    "appearances": f"SUM({_TOOK_PART})",
+    "starts": "SUM(COALESCE(a.is_starter, 0))",
+    "substitute_appearances": f"SUM(COALESCE(a.is_substitute, 0) = 1 AND {_TOOK_PART})",
+    "goal_contributions": "COALESCE(SUM(a.goals), 0) + COALESCE(SUM(a.assists), 0)",
+    "xg_on_target": "SUM(a.xgot)",
+    "clean_sheets": "SUM(COALESCE(a.clean_sheet, 0))",
+    "player_of_match_awards": "SUM(COALESCE(a.player_of_match, 0))",
+    "average_rating": "AVG(a.rating)",
+    "dribble_success_pct": (
+        "CASE WHEN SUM(a.attempted_dribbles) > 0 THEN "
+        "ROUND(100.0*SUM(a.successful_dribbles)/SUM(a.attempted_dribbles), 1) END"),
+    "pass_accuracy_pct": (
+        "CASE WHEN SUM(a.total_passes) > 0 THEN "
+        "ROUND(100.0*SUM(a.accurate_passes)/SUM(a.total_passes), 1) END"),
+}
 
 
 # The games a league table is made of: results that stand, regular season
@@ -159,39 +194,14 @@ def build_player_seasons(conn) -> int:
 def _rebuild_player_seasons(conn) -> int:
     conn.execute("DELETE FROM player_seasons")
 
-    sums = ",\n               ".join(f"SUM(a.{c}) AS {c}" for c in SUM_COLUMNS)
-    sql = f"""
-        INSERT INTO player_seasons (
-            season_id, player_id, team_id, appearances, starts,
-            substitute_appearances, goal_contributions, penalties_scored,
-            xg_on_target, clean_sheets, player_of_match_awards, average_rating,
-            dribble_success_pct, pass_accuracy_pct, {', '.join(SUM_COLUMNS)})
-        SELECT m.season_id, a.player_id, a.team_id,
-               COUNT(*),
-               SUM(COALESCE(a.is_starter, 0)),
-               SUM(COALESCE(a.is_substitute, 0)),
-               COALESCE(SUM(a.goals), 0) + COALESCE(SUM(a.assists), 0),
-               SUM(COALESCE(pen.pens, 0)),
-               SUM(a.xgot),
-               SUM(COALESCE(a.clean_sheet, 0)),
-               SUM(COALESCE(a.player_of_match, 0)),
-               AVG(a.rating),
-               CASE WHEN SUM(a.attempted_dribbles) > 0
-                    THEN ROUND(100.0*SUM(a.successful_dribbles)/SUM(a.attempted_dribbles), 1) END,
-               CASE WHEN SUM(a.total_passes) > 0
-                    THEN ROUND(100.0*SUM(a.accurate_passes)/SUM(a.total_passes), 1) END,
-               {sums}
+    columns = {**PLAYER_SEASON_KEY, **PLAYER_SEASON_DERIVED,
+               **{column: f"SUM(a.{column})" for column in SUM_COLUMNS}}
+    cur = conn.execute(f"""
+        INSERT INTO player_seasons ({', '.join(columns)})
+        SELECT {', '.join(columns.values())}
           FROM appearances a
           JOIN matches m ON m.id = a.match_id
-          LEFT JOIN (
-               SELECT match_id, player_id, COUNT(*) AS pens
-                 FROM match_events
-                WHERE is_goal = 1 AND is_penalty = 1
-                  AND COALESCE(is_own_goal, 0) = 0
-                GROUP BY match_id, player_id
-          ) pen ON pen.match_id = a.match_id AND pen.player_id = a.player_id
          WHERE m.is_completed = 1 AND a.team_id IS NOT NULL
-         GROUP BY m.season_id, a.player_id, a.team_id
-    """
-    cur = conn.execute(sql)
+         GROUP BY {', '.join(PLAYER_SEASON_KEY.values())}
+    """)
     return cur.rowcount

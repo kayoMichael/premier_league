@@ -13,9 +13,11 @@ from premier_league.data.cls.weather_record import WeatherRecord
 from premier_league.data.cls.season_squad_record import SeasonSquadRecord, SeasonSquadPlayerRecord
 from premier_league.data.cls.match_bundle import MatchBundle, ParseContext
 from premier_league.match_statistics.aggregates import build_team_seasons, build_player_seasons
+from premier_league.match_statistics.utils.helper import current_seasons
 from premier_league.match_statistics.utils.helper import _int, _get, stat_value, stat_total, split_pct, to_num, _pct_ratio, upsert, replace_rows, season_name_for, insert_rows
 from premier_league.match_statistics.utils.map import TEAM_STAT_MAP, TEAM_FRACTION_MAP, TEAM_IGNORED, SHOT_OUTCOME, BODY_PART, PLAYER_IGNORED, PLAYER_FRACTION_MAP, PLAYER_STAT_MAP, CARD_COLUMN, PLAYER_POSITION, fine_position, canonical_team_id
 from dataclasses import asdict
+from datetime import date
 from collections import Counter, defaultdict
 import sqlite3
 from typing import Optional
@@ -28,6 +30,7 @@ OUT = Path("matches")
 OUT.mkdir(exist_ok=True)
 TOTW_OUT = Path("totw")
 TOTW_OUT.mkdir(exist_ok=True)
+FIXTURES_OUT = Path("fixtures")
 SCHEMA_PATH = Path(__file__).parent / "schema.sql"
 
 class MatchPipeline(BaseDataSetScrapper):
@@ -142,6 +145,9 @@ class MatchPipeline(BaseDataSetScrapper):
         fixture list is read from the rendered league page, and each match's
         data is intercepted from the request its match page makes.
 
+        Each season's fixture list is also saved to fixtures/, which is how
+        games not played yet reach the database (see ingest_fixtures).
+
         Returns the gaps: {(league, season): [match ids not downloaded]}, with
         None in place of the list when the fixture list itself could not be
         read. An empty dict means every listed match is on disk.
@@ -179,6 +185,10 @@ class MatchPipeline(BaseDataSetScrapper):
                     print(f"{league} {season}: fixture list could not be read")
                     gaps[(league, season)] = None
                     continue
+                league_id = fixtures_path.split("/")[2]   # /leagues/47/fixtures/...
+                FIXTURES_OUT.mkdir(exist_ok=True)
+                (FIXTURES_OUT / f"{league_id}_{season}.json").write_text(
+                    json.dumps(fixtures, indent=2))
                 still_missing = self.download_matches(fixtures, fetch_match)
                 print(f"{league} {season}: {len(fixtures)} listed, "
                       f"{len(still_missing)} not downloaded {still_missing or ''}")
@@ -188,7 +198,11 @@ class MatchPipeline(BaseDataSetScrapper):
         return gaps
 
     def download_matches(self, fixtures, fetch_match, attempts=3) -> list[int]:
-        """Save every listed match that is not on disk yet.
+        """Save every listed match that has been played and is not on disk yet.
+
+        A game that has not been played is skipped: its match page has no
+        result to save, and a file saved now would never be refreshed. It
+        reaches the database through ingest_fixtures() instead.
 
         `fixtures` is a FotMob fixture list. `fetch_match(match_id, page_url)`
         returns that match's matchDetails payload, or None when it could not
@@ -203,7 +217,7 @@ class MatchPipeline(BaseDataSetScrapper):
         for fixture in fixtures:
             match_id = int(fixture["id"])
             out_file = OUT / f"{match_id}.json"
-            if out_file.exists():
+            if out_file.exists() or not _get(fixture, "status", "finished"):
                 continue
             for _ in range(attempts):
                 payload = fetch_match(match_id, fixture["pageUrl"])
@@ -214,13 +228,34 @@ class MatchPipeline(BaseDataSetScrapper):
                 still_missing.append(match_id)
         return still_missing
 
+    def update_database(self, seasons=None, **scrape_options) -> dict:
+        """Bring the archive and the database up to date.
+
+        For each (league, season), the seasons in progress today unless told
+        otherwise: download every match played since the last run, save the
+        fixture list, then rebuild the database, so games not played yet are
+        in it as not-completed matches. Safe to interrupt and run again, as
+        nothing already on disk is downloaded twice.
+
+        Returns the scrape's gaps (see scrape_matches); `scrape_options` are
+        passed through to it.
+        """
+        if seasons is None:
+            seasons = current_seasons(date.today())
+        gaps = self.scrape_matches(seasons, **scrape_options)
+        self.build_database()
+        return gaps
+
     def build_database(self) -> None:
         """Turn the scraped files on disk into a complete database.
 
-        Order matters: a squad attaches to a season row that only exists
-        once that season's matches are in, and the aggregates read both.
+        Order matters. Match pages go in first, so a fixture list only adds
+        the games they do not cover (the ones not played yet). A squad
+        attaches to a season row that only exists once that season's matches
+        or fixtures are in, and the aggregates read all of it.
         """
         self.inject_data()
+        self.ingest_fixtures()
         self.ingest_squads()
         build_team_seasons(self.conn)
         build_player_seasons(self.conn)
@@ -252,7 +287,6 @@ class MatchPipeline(BaseDataSetScrapper):
                     import traceback
                     traceback.print_exc()
 
-    # ---------------------------------------------------------------- squads
 
     @staticmethod
     def _squad_formation(players: list) -> Optional[str]:
@@ -355,12 +389,87 @@ class MatchPipeline(BaseDataSetScrapper):
             ok += 1
         print(f"squads: {ok} ingested, {skipped} skipped")
 
+    @staticmethod
+    def _status_label(status: dict) -> Optional[str]:
+        """FotMob's own label when it sends one ("Full-Time", "Postponed",
+        "Pen 4 - 1"); otherwise what the flags say. A game that has not
+        kicked off has no label at all."""
+        return (_get(status, "reason", "long")
+                or ("finished" if status.get("finished") else None)
+                or ("Not started" if status.get("started") is False else None))
+
+    @staticmethod
+    def _winner_on_score(m: MatchRecord) -> Optional[int]:
+        """The winning team's id from the score of a finished match; None for
+        a draw or a match with no result yet."""
+        if not m.finished or m.home_score is None or m.away_score is None:
+            return None
+        if m.home_score > m.away_score:
+            return m.home_team_id
+        if m.away_score > m.home_score:
+            return m.away_team_id
+        return None
+
+    @staticmethod
+    def _parse_fixture(entry: dict, league_id: int) -> MatchRecord:
+        """One entry of a season's fixture list -> MatchRecord."""
+        status = entry.get("status") or {}
+        home_score, _, away_score = (status.get("scoreStr") or "").partition(" - ")
+        m = MatchRecord(
+            id=_int(entry.get("id")),
+            league_id=league_id,
+            parent_league_id=league_id,
+            home_team_id=canonical_team_id(_int(_get(entry, "home", "id"))),
+            away_team_id=canonical_team_id(_int(_get(entry, "away", "id"))),
+            home_team_name=_get(entry, "home", "name"),
+            away_team_name=_get(entry, "away", "name"),
+            round=entry.get("round"),
+            # the list has no stage name; playoff rounds are the non-numeric
+            # ones ('1/8', '1/4', '1/2', 'final')
+            stage="regular_season" if str(entry.get("round")).isdigit() else "playoff",
+            kickoff_time_utc=status.get("utcTime"),
+            status=MatchPipeline._status_label(status),
+            home_score=_int(home_score),
+            away_score=_int(away_score),
+            finished=status.get("finished"),
+            cancelled=status.get("cancelled"),
+        )
+        m.winner_team_id = MatchPipeline._winner_on_score(m)
+        return m
+
+    def ingest_fixtures(self) -> None:
+        """Load fixtures/{leagueId}_{season}.json, the season lists the
+        scraper saves, as match rows.
+
+        This is how a game that has not been played gets into the database:
+        the list knows the teams, round and kickoff, and the row is stored as
+        not completed. When the game is played its match page is ingested
+        under the same id and completes the row in place. A match already
+        completed from its match page is left alone, so a stale list on disk
+        cannot undo it.
+        """
+        for f in sorted(FIXTURES_OUT.glob("*.json")):
+            league_id = int(f.stem.split("_", 1)[0])
+            for entry in json.loads(f.read_text()):
+                match = self._parse_fixture(entry, league_id)
+                if any((name or "").startswith("Winner ")
+                       for name in (match.home_team_name, match.away_team_name)):
+                    continue  # a bracket slot ("Winner QF 4"), not a club yet
+                held = self.conn.execute(
+                    "SELECT is_completed FROM matches WHERE id = ?", (match.id,)).fetchone()
+                if held and held[0]:
+                    continue  # already ingested from its match page, which knows more
+                with self.conn:
+                    self.insert_bundle(MatchBundle(match=match))
+
     def parse_match(self, data: dict) -> MatchBundle:
         ctx = ParseContext()
         m = self._parse_match(data, ctx)
         events = self._parse_events(data, m)
         appearances = self._parse_appearances(data, m, ctx)
-        self._apply_cards(appearances, events)
+        self._apply_timeline_counts(appearances, events)
+        for appearance in appearances:   # after the timeline: it needs penalties scored
+            self._fill_known_zeros(appearance, m)
         return MatchBundle(
             match=m,
             team_stats=self._parse_team_stats(data, m, ctx),
@@ -498,7 +607,7 @@ class MatchPipeline(BaseDataSetScrapper):
             stage="playoff" if "playoff" in (g.get("leagueName") or "").lower()
                   else "regular_season",
             kickoff_time_utc=g.get("matchTimeUTCDate"),
-            status=_get(status, "reason", "long") or ("finished" if status.get("finished") else None),
+            status=MatchPipeline._status_label(status),
             result_string=status.get("scoreStr"),
             finished=status.get("finished"),
             cancelled=status.get("cancelled"),
@@ -516,18 +625,16 @@ class MatchPipeline(BaseDataSetScrapper):
         )
 
         # scores: match header.teams to home/away by id, don't trust ordering
-        for t in _get(data, "header", "teams", default=[]) or []:
+        # A game that has not kicked off is sent with a 0-0 placeholder.
+        teams = [] if status.get("started") is False else _get(data, "header", "teams", default=[])
+        for t in teams or []:
             tid = canonical_team_id(_int(t.get("id")))
             if tid == m.home_team_id:
                 m.home_score = _int(t.get("score"))
             elif tid == m.away_team_id:
                 m.away_score = _int(t.get("score"))
 
-        if m.finished and m.home_score is not None and m.away_score is not None:
-            if m.home_score > m.away_score:
-                m.winner_team_id = m.home_team_id
-            elif m.away_score > m.home_score:
-                m.winner_team_id = m.away_team_id
+        m.winner_team_id = MatchPipeline._winner_on_score(m)
         # penalties override (whoLostOnPenalties gives the loser)
         lost_pens = status.get("whoLostOnPenalties")
         if lost_pens:
@@ -637,6 +744,8 @@ class MatchPipeline(BaseDataSetScrapper):
                         "position": PLAYER_POSITION.get(p.get("usualPlayingPositionId")),
                         "lineup_position": fine_position(p.get("verticalLayout")),
                         "formation_slot": _int(p.get("positionId")),
+                        # only the captain carries the flag; nobody is sent False
+                        "captain": True if p.get("isCaptain") else None,
                     }
                     for se in perf.get("substitutionEvents") or []:
                         if se.get("type") == "subIn":
@@ -668,6 +777,49 @@ class MatchPipeline(BaseDataSetScrapper):
         unresolved.add(team_id)
         return team_id
 
+    @staticmethod
+    def _fill_known_zeros(rec: AppearanceRecord, m: MatchRecord) -> None:
+        """Turn the blanks that are really zeros into zeros, in place.
+
+        FotMob leaves a stat out when it is zero, so a player who took no
+        shots has no xG entry at all. Stored as-is, a blank would mean two
+        things: "this match has no xG data" and "the value was zero". Where
+        the match is flagged as having xG and the player was on the pitch,
+        the second is a known zero:
+
+            xg, npxg     0 when he took no shots
+            npxg         also 0 when every shot he took was a penalty
+            xgot         0 when he had no shot on target
+            xa           0 when he created no chances (FotMob never sends an
+                         xA of zero; one that rounds to 0.00 is left out)
+            xg_plus_xa   xg + xa when both are known, which is what FotMob's
+                         own figure always equals
+
+        Everything else stays blank, meaning unknown: a match without xG
+        coverage, a substitute who never came on, and a shot or a created
+        chance that FotMob sent no value for.
+
+        goals_prevented is deliberately not handled here. FotMob only began
+        sending it for most goalkeepers in 2024-25, so in earlier seasons a
+        blank means "not measured" even though the match has xG.
+        """
+        if m.coverage_level != "xG" or not rec.minutes_played:
+            return
+        if not rec.shots:
+            if rec.xg is None:
+                rec.xg = 0.0
+            if rec.npxg is None:
+                rec.npxg = 0.0
+        penalties_taken = (rec.penalties_scored or 0) + (rec.penalties_missed or 0)
+        if rec.npxg is None and rec.xg is not None and rec.shots == penalties_taken:
+            rec.npxg = 0.0
+        if not rec.shots_on_target and rec.xgot is None:
+            rec.xgot = 0.0
+        if not rec.chances_created and rec.xa is None:
+            rec.xa = 0.0
+        if rec.xg_plus_xa is None and rec.xg is not None and rec.xa is not None:
+            rec.xg_plus_xa = round(rec.xg + rec.xa, 2)
+
     def _parse_appearances(self, data: dict, m: MatchRecord, ctx: ParseContext) -> list[AppearanceRecord]:
         pstats = _get(data, "content", "playerStats", default={}) or {}
         lineup = self._lineup_index(data)
@@ -698,6 +850,7 @@ class MatchPipeline(BaseDataSetScrapper):
                 rec.position = li["position"]
                 rec.lineup_position = li["lineup_position"]
                 rec.formation_slot = li["formation_slot"]
+                rec.captain = li["captain"]
                 if li["potm"]:
                     rec.player_of_match = True
 
@@ -920,19 +1073,23 @@ class MatchPipeline(BaseDataSetScrapper):
 
 
     @staticmethod
-    def _apply_cards(appearances: list[AppearanceRecord],
+    def _apply_timeline_counts(appearances: list[AppearanceRecord],
                      events: list[EventRecord]) -> None:
-        """Fill per-player card counts from the match timeline, in place.
+        """Fill the per-player counts that only the match timeline knows, in
+        place: cards and penalties scored.
 
-        FotMob does not expose cards in content.playerStats at all, so the
-        timeline is the only source. A second-yellow dismissal arrives as a
-        'YellowRed' event alongside its own 'Yellow', so a sent-off player ends
-        up yellow_cards=1, second_yellow_cards=1, red_cards=0 — matching how
-        football records it. Left as NULL rather than 0 when a player has no
-        card, consistent with every other stat column here."""
+        FotMob does not put either in content.playerStats. A second-yellow
+        dismissal arrives as a 'YellowRed' event alongside its own 'Yellow',
+        so a sent-off player ends up yellow_cards=1, second_yellow_cards=1,
+        red_cards=0, matching how football records it. Shootout kicks are a
+        separate list in the payload and are never counted here. Left as NULL
+        rather than 0 when there is nothing to count, like every other stat
+        column."""
         tally: dict[int, Counter] = defaultdict(Counter)
         for e in events:
             col = CARD_COLUMN.get(e.card_type)
+            if e.is_goal and e.is_penalty and not e.is_own_goal:
+                col = "penalties_scored"
             if col and e.player_id is not None:
                 tally[e.player_id][col] += 1
         for a in appearances:

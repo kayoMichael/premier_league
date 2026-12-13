@@ -1,6 +1,8 @@
 import re
+from datetime import date
 from typing import Any, Optional
 from premier_league.data.cls.match_record import MatchRecord
+from premier_league.utils.url import MATCH_STATISTICS_LEAGUE
 
 MLS_CALENDAR_LEAGUES = {130, 10000002}   # MLS seasons are calendar years
 
@@ -131,3 +133,15 @@ def season_name_for(m: MatchRecord) -> str:
     if month in (7, 8) and m.round is not None and m.round_name is not None and (int(m.round) or int(m.round_name) or 0) > 10:
         start -= 1
     return f"{start}-{start + 1}"
+
+
+def current_seasons(today: date) -> list[tuple[str, str]]:
+    """(league, season) for the season each league is in on `today`.
+
+    European leagues turn over on 1 July, the same boundary season_name_for()
+    uses: by then last season's stragglers are played and the new fixture
+    list is published. MLS runs on the calendar year.
+    """
+    start = today.year if today.month >= 7 else today.year - 1
+    return [(league, str(today.year) if league == "mls" else f"{start}-{start + 1}")
+            for league in MATCH_STATISTICS_LEAGUE]

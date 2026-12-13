@@ -14,6 +14,7 @@ from premier_league.match_statistics.aggregates import (
 )
 from tests.unit.match_statistics.support import (
     ingest,
+    listed,
     match_payload,
     player_stats,
     squad_player,
@@ -113,3 +114,23 @@ def test_running_the_pipeline_module_builds_the_complete_database(tmp_path):
     assert result.returncode == 0, result.stderr
     db_path = tmp_path / "matches.db"
     assert {t: row_count(db_path, t) for t in COMPLETE_DATABASE} == COMPLETE_DATABASE
+
+
+def test_build_database_includes_listed_games_not_played_yet(pipeline, tmp_path, db_path):
+    write_archive(tmp_path)
+    (tmp_path / "fixtures").mkdir()
+    (tmp_path / "fixtures" / f"{PREMIER_LEAGUE}_2024-2025.json").write_text(json.dumps(
+        [listed(2, played=False, kickoff="2025-05-25T15:00:00.000Z",
+                home=(HOME, "Team 10"), away=(AWAY, "Team 11"))]))
+
+    pipeline.build_database()
+    pipeline.conn.close()
+
+    db = sqlite3.connect(db_path)
+    try:
+        matches = db.execute("SELECT id, is_completed FROM matches ORDER BY id").fetchall()
+        table_games = db.execute("SELECT played FROM team_seasons").fetchall()
+    finally:
+        db.close()
+    assert matches == [(1, 1), (2, 0)]
+    assert table_games == [(1,), (1,)]   # the unplayed game is not in the table
