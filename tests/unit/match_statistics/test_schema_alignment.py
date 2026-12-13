@@ -4,6 +4,8 @@ Both directions have bitten this pipeline: stats that were parsed but had no
 record field were dropped without a word, and columns nothing ever wrote sat
 empty looking like missing data.
 """
+from dataclasses import fields
+
 from premier_league.data.cls.appearance_record import AppearanceRecord
 from premier_league.match_statistics.aggregates import (
     PLAYER_SEASON_DERIVED,
@@ -24,7 +26,7 @@ def columns_of(pipeline, table):
 
 
 def appearance_fields():
-    return set(AppearanceRecord.__dataclass_fields__) - NOT_STORED
+    return {field.name for field in fields(AppearanceRecord)} - NOT_STORED
 
 
 def test_every_appearances_column_is_one_the_parser_can_fill(pipeline):
